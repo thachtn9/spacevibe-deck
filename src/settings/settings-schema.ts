@@ -47,6 +47,7 @@ export interface Settings {
   fontFamily: string;
   fontSize: number;
   themeId: string;
+  matrixTheme: boolean;
   colorOverrides: Partial<TerminalColors>;
   focusExpand: boolean;
   showPaneBar: boolean;
@@ -250,6 +251,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // data it is supposed to validate independently. Every stored id, including
   // the four upstream palettes and any imported file, still validates.
   themeId: "deck-dark",
+  matrixTheme: false,
   colorOverrides: {},
   focusExpand: false,
   showPaneBar: false,
@@ -597,6 +599,7 @@ export function validateSettings(raw: unknown): Settings {
         ? clampFontSize(source.fontSize)
         : DEFAULT_SETTINGS.fontSize,
     themeId: typeof source.themeId === "string" ? source.themeId : DEFAULT_SETTINGS.themeId,
+    matrixTheme: source.matrixTheme === true,
     colorOverrides: validateColorOverrides(source.colorOverrides),
     focusExpand:
       typeof source.focusExpand === "boolean" ? source.focusExpand : DEFAULT_SETTINGS.focusExpand,

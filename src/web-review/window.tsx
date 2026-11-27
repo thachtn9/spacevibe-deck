@@ -343,7 +343,11 @@ function Queue() {
                     ? "Waiting for confirmed idle state"
                     : "Queued"
             : {
+                spawning: "Starting session…",
                 dispatching: "Sending…",
+                working: "Working…",
+                completed: "Completed",
+                failed: "Failed",
                 sent: "Sent",
                 staged: "Check composer",
                 uncertain: "Check delivery",

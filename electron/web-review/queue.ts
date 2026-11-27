@@ -63,6 +63,8 @@ export class ReviewQueue {
             .at(-1);
           if (
             !candidate ||
+            candidate.phase !== "idle" ||
+            candidate.confidence !== "explicit" ||
             !reviewReady(candidate) ||
             batch.annotations.some((a) => !a.comment.trim()) ||
             (previous &&

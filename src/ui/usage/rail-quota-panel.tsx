@@ -8,8 +8,8 @@ import {
   cliQuotaLoading,
   observeCliQuota,
 } from "../../usage/cli-quota-store";
+import { AgentGlyph } from "../controls/agent-glyph";
 import { AccountHandle, type QuotaAccountActions } from "./cli-quota";
-import { RailCodexCost } from "./rail-codex-cost";
 import "./rail-quota-panel.css";
 
 function weeklyReset(at: number): string {
@@ -138,9 +138,10 @@ function AccountRow({ account, actions, now }: AccountQuotaProps) {
       description={description}
       className={`rail-quota__row ${stale ? "is-stale" : ""}`}
     >
-      <strong class="rail-quota__row-name" aria-hidden="true">
-        {account.name}
-      </strong>
+      <span class="rail-quota__row-account" aria-hidden="true">
+        <AgentGlyph agent={account.agent} className="rail-quota__row-glyph" />
+        <strong class="rail-quota__row-name">{account.name}</strong>
+      </span>
       <span class="rail-quota__row-details" aria-hidden="true">
         <span class="rail-quota__meters">
           <QuotaMeter
@@ -173,6 +174,16 @@ function AccountRow({ account, actions, now }: AccountQuotaProps) {
   );
 }
 
+function isRailQuotaAccount(account: CliQuotaAccount): boolean {
+  if (account.agent === "codex") return true;
+  if (account.agent !== "agy") return false;
+  return (
+    account.isUltra === true ||
+    account.id.toLowerCase() === "ultra" ||
+    account.name.toLowerCase() === "ultra"
+  );
+}
+
 /** Independent sidebar region; its observer shares the dock's existing poll. */
 export function RailQuotaPanel({
   accountActions,
@@ -189,12 +200,13 @@ export function RailQuotaPanel({
     return () => clearInterval(timer);
   }, [now]);
   const snapshot = cliQuota.value;
-  const accounts = (snapshot?.accounts.filter((account) => account.agent === "codex") ?? []).sort(
-    (a, b) => a.name.localeCompare(b.name, "en", { numeric: true }),
+  const accounts = (snapshot?.accounts.filter(isRailQuotaAccount) ?? []).sort(
+    (a, b) =>
+      Number(a.agent !== "codex") - Number(b.agent !== "codex") ||
+      a.name.localeCompare(b.name, "en", { numeric: true }),
   );
   return (
     <section class="rail-quota" aria-label="Sidebar quota">
-      {cliQuotaAvailable && <RailCodexCost />}
       <header class="rail-quota__head">
         <h2>Quota</h2>
         <span>Remaining</span>
@@ -205,10 +217,10 @@ export function RailQuotaPanel({
           <p role="status">CLI Manager offline.{snapshot ? " Cached quota." : ""}</p>
         )}
         {!snapshot && cliQuotaLoading.value && <p role="status">Reading quota…</p>}
-        {snapshot && !snapshot.accounts.some((account) => account.agent === "codex") && (
-          <p role="status">No Codex accounts in CLI Manager.</p>
+        {snapshot && !accounts.length && (
+          <p role="status">No Codex or AGY Ultra accounts in CLI Manager.</p>
         )}
-        <div class="rail-quota__rows" aria-label="Codex quota">
+        <div class="rail-quota__rows" aria-label="Codex and AGY Ultra quota">
           {accounts.map((account) => (
             <AccountRow
               key={account.id}

@@ -17,7 +17,12 @@ const fixture = {
           gemini_5h_reset: "2026-10-15T09:00:00Z",
         },
       },
-      acc2: { name: "acc2", quota: { status: "ok", gemini_5h_pct: 98.2, fetched_at: fetched } },
+      acc2: {
+        name: "acc2",
+        is_ultra: true,
+        plan_type: "Ultra",
+        quota: { status: "ok", gemini_5h_pct: 98.2, fetched_at: fetched },
+      },
     },
   },
   codex: {
@@ -44,10 +49,11 @@ describe("CLI Manager quota", () => {
     expect(result.accounts[0]).toMatchObject({
       agent: "agy",
       active: true,
+      isUltra: true,
       fiveHour: 98.2,
       weekly: null,
     });
-    expect(result.accounts[1]).toMatchObject({ fiveHour: 0, weekly: 99.3 });
+    expect(result.accounts[1]).toMatchObject({ isUltra: false, fiveHour: 0, weekly: 99.3 });
     expect(formatQuota(0)).toBe("0%");
     expect(formatQuota(98.2)).toBe("98.2%");
     expect(result.accounts[1]).not.toHaveProperty("email");

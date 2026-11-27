@@ -6,6 +6,8 @@ export interface ReviewRect {
   height: number;
 }
 
+export const REVIEW_CODEX_LAUNCH_COMMAND = `cli-codex -m gpt-6.2-sol -c 'model_reasoning_effort="low"' -c 'service_tier="fast"' -c tui.animations=false`;
+
 export interface ReviewCapture {
   kind: "element" | "region";
   url: string;
@@ -61,16 +63,44 @@ export interface ReviewCandidate extends ReviewTarget {
   inputPending: boolean;
 }
 
+export interface ReviewProjectSession {
+  id: string;
+  root: string;
+  target: ReviewTarget;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
 export type ReviewDelivery = "sent" | "waiting" | "target-changed" | "staged" | "uncertain";
+
+export type ReviewBatchStatus =
+  | "spawning"
+  | "queued"
+  | "dispatching"
+  | "working"
+  | "completed"
+  | "failed"
+  | "sent"
+  | "staged"
+  | "uncertain"
+  | "cancelled";
+
 export interface ReviewBatch {
   id: string;
   createdAt: number;
   target: ReviewTarget;
   annotations: ReviewAnnotation[];
-  status: "queued" | "dispatching" | "sent" | "staged" | "uncertain" | "cancelled";
+  status: ReviewBatchStatus;
   message: string;
   attemptId: string | null;
   deliveredAt: number | null;
+  screenKey?: string;
+  screenLabel?: string;
+  turnId?: string | null;
+  previousTurnId?: string | null;
+  result?: string | null;
+  completedAt?: number | null;
+  dismissed?: boolean;
 }
 
 export interface ReviewProject {
@@ -89,16 +119,57 @@ export interface ReviewSnapshot {
   theme: Record<string, string>;
 }
 
-export function sameReviewTarget(a: ReviewTarget, b: ReviewTarget): boolean {
+export interface ReviewCommandRequest {
+  commandId: string;
+  action: "spawn" | "close" | "focus";
+  root?: string;
+  screenLabel?: string;
+  paneId?: number;
+  clientId?: string;
+}
+
+export function normalizeReviewScreen(rawUrl: string): {
+  origin: string;
+  screenKey: string;
+  screenLabel: string;
+} {
+  const parsed = new URL(rawUrl);
+  if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+    throw new Error("Review HTTP or HTTPS pages only.");
+  }
+  const pathname =
+    parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : parsed.pathname || "/";
+  let hashRoute = "";
+  if (parsed.hash.startsWith("#/") || parsed.hash.startsWith("#!/")) {
+    const rawHash = parsed.hash.replace(/^#!?/, "").split("?")[0].trim();
+    if (rawHash) {
+      hashRoute = rawHash.length > 1 ? rawHash.replace(/\/+$/, "") : rawHash;
+    }
+  }
+  const screenKey = `${parsed.origin}${pathname}${hashRoute ? `#${hashRoute}` : ""}`;
+  const rawLabel = hashRoute || pathname || "/";
+  const screenLabel = rawLabel.length > 48 ? `…${rawLabel.slice(-47)}` : rawLabel;
+  return { origin: parsed.origin, screenKey, screenLabel };
+}
+
+export function sameReviewProcess(a: ReviewTarget, b: ReviewTarget): boolean {
   return (
     a.clientId === b.clientId &&
     a.paneId === b.paneId &&
     a.tabKey === b.tabKey &&
     a.agent === b.agent &&
-    a.sessionId === b.sessionId &&
     a.processId === b.processId &&
-    a.terminalRef === b.terminalRef &&
-    a.startedAt === b.startedAt
+    a.terminalRef === b.terminalRef
+  );
+}
+
+export function sameReviewTarget(a: ReviewTarget, b: ReviewTarget): boolean {
+  return (
+    sameReviewProcess(a, b) &&
+    a.startedAt === b.startedAt &&
+    (a.sessionId === b.sessionId ||
+      (a.sessionId.startsWith("process-") && !b.sessionId.startsWith("process-")) ||
+      (b.sessionId.startsWith("process-") && !a.sessionId.startsWith("process-")))
   );
 }
 

@@ -18,126 +18,149 @@
     );
   }
 
+  function hasRecentGesture() {
+    return Date.now() - _gesture <= 2500;
+  }
+
   async function request(message) {
     const reply = await chrome.runtime.sendMessage(message);
     if (reply?.error) throw new Error(reply.error);
     return reply?.value;
   }
 
-  async function syncNotes() {
-    const reply = await request({ type: "get_notes" });
-    if (Array.isArray(reply?.notes)) {
-      window.dispatchEvent(
-        new CustomEvent("deck:web-review-sync-notes", {
-          detail: JSON.stringify(reply.notes),
-        }),
-      );
-    }
-  }
-  window.addEventListener("deck:web-review-ready", () => syncNotes().catch(() => {}));
+  let initialSync = true;
+  let toolbarOpen = false;
+  let pollTimer = null;
+  let hasActiveWork = false;
 
-  function delivery(value) {
+  function emitState(value) {
     window.dispatchEvent(
-      new CustomEvent("deck:web-review-delivery", { detail: JSON.stringify(value) }),
+      new CustomEvent("deck:web-review-state", { detail: JSON.stringify(value) }),
     );
   }
-  async function status() {
-    try {
-      delivery(await request({ type: "status" }));
-    } catch (error) {
-      delivery({ error: error.message });
-    }
-  }
-  let statusTimer;
-  window.addEventListener("deck:web-review-ready", (e) => {
-    clearInterval(statusTimer);
-    if (e.detail === "open") statusTimer = setInterval(() => void status(), 5000);
-    if (e.detail !== "closed") void status();
-  });
-  for (const type of ["send", "dismiss"]) {
-    window.addEventListener("deck:web-review-" + type, () => {
-      if (Date.now() - _gesture > 1500) return;
-      delivery({ sending: true });
-      request({ type })
-        .then(async (result) => {
-          await syncNotes();
-          if (type === "dismiss") await status();
-          else delivery({ ...result, pending: result.status !== "sent" });
-        })
-        .catch((error) => delivery({ error: error.message, pending: true }));
-    });
+
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    if (!toolbarOpen && !hasActiveWork) return;
+    const interval = hasActiveWork ? 1500 : 5000;
+    pollTimer = setTimeout(() => {
+      void syncState();
+    }, interval);
   }
 
-  // Handle capture event from in-page script
-  window.addEventListener("deck:web-review-capture", (e) => {
-    let raw = "";
-    let comment = "";
-    let steps = "";
-    if (typeof e.detail === "string") {
-      raw = e.detail;
-      try {
-        comment = JSON.parse(raw).comment || "";
-      } catch {
-        return;
-      }
-    } else if (e.detail && typeof e.detail === "object") {
-      raw = e.detail.raw || "";
-      comment = e.detail.comment || "";
-      steps = e.detail.steps || "";
+  async function syncState(notice) {
+    try {
+      const state = await request({ type: "page_state", url: location.href });
+      const requests = Array.isArray(state?.requests) ? state.requests : [];
+      hasActiveWork = requests.some((r) =>
+        ["spawning", "queued", "dispatching", "working"].includes(r.status),
+      );
+      emitState({
+        ...state,
+        initialSync,
+        ...(notice ? { notice } : {}),
+      });
+      initialSync = false;
+    } catch (error) {
+      emitState({ error: error.message });
+    } finally {
+      schedulePoll();
     }
-    if (!raw || raw.length > 24000) return;
-    request({ type: "capture", raw, comment, steps })
-      .then(async (res) => {
-        if (res?.success) await syncNotes();
-        if (res?.error) delivery({ error: res.error });
-        window.dispatchEvent(
-          new CustomEvent("deck:web-review-capture-result", {
-            detail: JSON.stringify(res || {}),
-          }),
-        );
-      })
-      .catch((err) => {
-        window.dispatchEvent(
-          new CustomEvent("deck:web-review-capture-result", {
-            detail: JSON.stringify({ error: err.message }),
-          }),
-        );
+  }
+
+  window.addEventListener("deck:web-review-ready", (e) => {
+    if (e.detail === "open") toolbarOpen = true;
+    else if (e.detail === "closed") toolbarOpen = false;
+    void syncState();
+  });
+
+  window.addEventListener("deck:web-review-send-request", (e) => {
+    if (!hasRecentGesture()) return;
+    if (typeof e.detail !== "string" || e.detail.length > 28000) return;
+    request({ type: "send_request", raw: e.detail })
+      .then(() => syncState("Sent request to Codex"))
+      .catch((error) => {
+        void syncState();
+        emitState({ error: error.message });
       });
   });
 
-  window.addEventListener("deck:web-review-edit-note", (e) => {
+  window.addEventListener("deck:web-review-retry-request", (e) => {
+    if (!hasRecentGesture()) return;
     try {
-      const { id, comment } = JSON.parse(e.detail);
-      request({ type: "edit", id, comment })
-        .then(syncNotes)
-        .catch(() => {});
+      const { id } = JSON.parse(e.detail);
+      if (!id) return;
+      request({ type: "retry_request", id })
+        .then(() => syncState("Retrying request…"))
+        .catch((error) => emitState({ error: error.message }));
     } catch {}
   });
 
-  // Handle note removal from in-page pin
-  window.addEventListener("deck:web-review-remove-note", (e) => {
-    const id = e.detail && typeof e.detail === "object" ? e.detail.id : e.detail;
-    if (id) {
-      request({ type: "remove", id })
-        .then(syncNotes)
-        .catch(() => {});
-    }
+  window.addEventListener("deck:web-review-dismiss-request", (e) => {
+    if (!hasRecentGesture()) return;
+    try {
+      const { id } = JSON.parse(e.detail);
+      if (!id) return;
+      request({ type: "dismiss_request", id })
+        .then(() => syncState())
+        .catch((error) => emitState({ error: error.message }));
+    } catch {}
   });
 
-  // Sync pins on storage changes
+  window.addEventListener("deck:web-review-set-root", (e) => {
+    if (!hasRecentGesture()) return;
+    try {
+      const { root } = JSON.parse(e.detail);
+      if (!root) return;
+      request({ type: "set_root", origin: location.origin, root })
+        .then(() => syncState("Project folder saved"))
+        .catch((error) => emitState({ error: error.message }));
+    } catch {}
+  });
+
+  window.addEventListener("deck:web-review-pick-root", () => {
+    if (!hasRecentGesture()) return;
+    request({ type: "pick_root", origin: location.origin })
+      .then((res) => {
+        if (!res?.canceled) void syncState("Project folder saved");
+      })
+      .catch((error) => emitState({ error: error.message }));
+  });
+
+  window.addEventListener("deck:web-review-reset-session", (e) => {
+    if (!hasRecentGesture()) return;
+    try {
+      const { root } = JSON.parse(e.detail || "{}");
+      request({ type: "reset_session", root, url: location.href })
+        .then(() => syncState("Session closed — next send starts a fresh session"))
+        .catch((error) => emitState({ error: error.message }));
+    } catch {}
+  });
+
+  window.addEventListener("deck:web-review-focus-session", (e) => {
+    if (!hasRecentGesture()) return;
+    try {
+      const data = JSON.parse(e.detail || "{}");
+      request({
+        type: "focus_session",
+        paneId: data.paneId,
+        root: data.root,
+        url: location.href,
+      }).catch((error) => emitState({ error: error.message }));
+    } catch {}
+  });
+
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes.notes) {
-      window.dispatchEvent(
-        new CustomEvent("deck:web-review-sync-notes", {
-          detail: JSON.stringify(changes.notes.newValue || []),
-        }),
-      );
+    if (
+      area === "local" &&
+      ["originRoots", "lastRoot", "failedRequests"].some((k) => k in changes)
+    ) {
+      void syncState();
     }
   });
 
-  syncNotes().catch(() => {});
+  void syncState();
 
-  // In-page Alt+X listener fallback
   window.addEventListener(
     "keydown",
     (e) => {

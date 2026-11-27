@@ -134,7 +134,9 @@ through `color-mix`.
   luminance as its palette's tinted ink, so the derived `--text-*` ladder stays neutral
   (6% saturation ceiling, tested). The ANSI sixteen are untouched; `cursor` follows
   `foreground` only where the palette had them equal. `deck-dark` ships `#e7e7e7` and
-  `deck-light` `#272727`. Imported themes keep their own foreground. Anchor:
+  `deck-light` `#272727`. Imported themes keep their own foreground. The optional Matrix
+  theme uses green foreground throughout Deck and follows the DL-3.5 contrast floors.
+  Anchor:
   [`THEME_PRESETS`](../src/settings/themes.ts).
 - **DL-3.7** _(pattern)_ Settings chrome is achromatic: inside `.settings-screen` an
   enabled toggle, a selected segment, a step icon, hover and the focus ring sit on the
@@ -143,22 +145,21 @@ through `color-mix`.
 
 ## 4. Typography
 
-- **DL-4.1** Chrome text uses `--ui-font` everywhere: labels, values, paths, shortcut
-  chips, headings. Monospace belongs to the terminal and to two pictures of terminals:
-  the Agent Board's `.agent-board` subtree and Mission Control's window bodies, both in
-  `--board-font` (the §31 code stack, declared once in `01-tokens.css`). The terminal's
-  own font comes from the user's `fontFamily` setting through
-  [`toFontStack`](../src/terminal/pane.ts); no chrome token reads it, and `--board-font`
-  never does either.
+- **DL-4.1** Chrome text uses the bundled JetBrains Mono through `--ui-font` in every color
+  mode. The Agent Board's `.agent-board` subtree and Mission Control's window bodies use
+  `--board-font` (the §31 code stack in `01-tokens.css`). The terminal's font comes from the
+  user's `fontFamily` setting through [`toFontStack`](../src/terminal/pane.ts).
 - **DL-4.2** Values use `font-variant-numeric: tabular-nums` so changing numbers do not
   jitter.
 - **DL-4.3** No `text-transform: uppercase`, no all-caps spelling used as styling and no
   `letter-spacing` on readable copy. Acronyms and proper nouns keep their own casing
-  (`USD`, `VS Code`). The test allowlists hold exactly three exceptions:
+  (`USD`, `VS Code`). The test allowlists hold these exceptions:
   - `.pane__anchor-grip`, `letter-spacing: -1px`: glyph geometry that draws the `⋮⋮` grip;
   - `.settings-screen__title`, `letter-spacing: -0.02em`: optical correction at 24px;
   - `.board-label` (Agent Board): uppercase with `var(--label-tracking)` (0.06em), weight
-    400, `--text-faint`, for the nav's two group headings and the state word only.
+    400, `--text-faint`, for the nav's two group headings and the state word only;
+  - In Matrix mode, the sidebar brand, project names, Quota and Agent cost use uppercase.
+    Project names use 0.12em tracking and quota headings use 0.08em tracking.
 - **DL-4.4** Standard chrome text uses four named sizes:
 
   | role      | variable       | size   | carries                                                 |

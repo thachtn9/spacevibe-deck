@@ -18,6 +18,21 @@ import {
 } from "./themes";
 
 describe("resolveTheme", () => {
+  it("applies Matrix across Deck and restores the saved palette when disabled", () => {
+    const base = {
+      ...DEFAULT_SETTINGS,
+      themeId: DECK_LIGHT_ID,
+      colorOverrides: { foreground: "#242424" },
+    };
+    const enabled = { ...base, matrixTheme: true };
+    const theme = resolveTheme(enabled);
+
+    expect(theme).toMatchObject({ background: "#000000", foreground: "#00ff00" });
+    expect(themeModeOf(enabled)).toBe("dark");
+    expect(checkChromeTextContrast("#000000", "#00ff00").ok).toBe(true);
+    expect(resolveTheme(base)).toMatchObject({ background: "#f5f6f8", foreground: "#242424" });
+  });
+
   // xterm defaults overviewRulerBorder to #ffffff — a white hairline next to
   // the scrollbar once overviewRuler.width is set (see terminal/pane.ts).
   it.each(THEME_PRESETS)("hides the overview ruler border on $id", (preset) => {

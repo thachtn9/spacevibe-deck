@@ -5,7 +5,12 @@ import { accountFromCommand } from "../lib/persistent-terminal";
 import { persistentTerminal } from "./persistent-terminal-client";
 import { ReviewInputGuard, deliverReviewPrompt } from "./web-review-delivery";
 import { webReviewHost } from "../host/web-review-host";
-import type { ReviewCandidate, ReviewDelivery, ReviewTarget } from "../lib/web-review";
+import {
+  REVIEW_CODEX_LAUNCH_COMMAND,
+  type ReviewCandidate,
+  type ReviewDelivery,
+  type ReviewTarget,
+} from "../lib/web-review";
 import type { SessionActivity } from "../lib/agent-resume";
 import { folderShellRoot } from "../ui/folder-shell-state";
 import { codeViewerRoot } from "../files/code-viewer-store";
@@ -42,7 +47,7 @@ import { sendAgentNotification } from "../lib/native-notification";
 import { getDesktopEnvironment } from "../lib/platform";
 import { BUILT_IN_PRESET } from "../lib/preset-schema";
 import { agentForWorkspace, type AgentChoice } from "../lib/workspace-recents";
-import { workspacesData } from "../open-board/workspaces-store";
+import { recordWorkspaceOpen, workspacesData } from "../open-board/workspaces-store";
 import {
   agentOptions,
   agentProcessMatchers,
@@ -2439,9 +2444,18 @@ export function createTabManager(
             const view = tabViews.value
               .find((v) => v.key === tab.key)
               ?.panes?.find((p) => p.paneId === paneId);
-            const composerEmpty = tab.manager.reviewComposerEmpty?.(paneId) === true;
+            const managedFresh =
+              managedReviewPanes.has(paneId) &&
+              !attention.hasRun &&
+              !sessionId.startsWith("process-");
+            const composerEmpty =
+              tab.manager.reviewComposerEmpty?.(paneId) === true || managedFresh;
+            const effectivePhase =
+              composerEmpty && attention.phase === "unknown" && !attention.hasRun
+                ? "idle"
+                : attention.phase;
             const confidence =
-              composerEmpty && attention.phase === "idle" ? "explicit" : attention.phaseConfidence;
+              composerEmpty && effectivePhase === "idle" ? "explicit" : attention.phaseConfidence;
             return [
               {
                 clientId,
@@ -2454,7 +2468,7 @@ export function createTabManager(
                 terminalRef: persistentTerminal.reference(paneId) ?? null,
                 startedAt: view?.startedAt ?? 0,
                 label: `${info.agent === "codex" ? "Codex" : "AGY"}${info.account ? ` · ${info.account}` : ""} · ${sessionId.slice(0, 8)}`,
-                phase: attention.phase,
+                phase: effectivePhase,
                 confidence,
                 attention: attention.attention,
                 hasRun: attention.hasRun,
@@ -2462,7 +2476,7 @@ export function createTabManager(
                 revision: attention.revision,
                 inputPending: reviewInput.pending(
                   paneId,
-                  attention.phase,
+                  effectivePhase,
                   confidence,
                   composerEmpty,
                   sessionId.startsWith("process-"),
@@ -2471,6 +2485,77 @@ export function createTabManager(
             ];
           }),
     );
+  }
+
+  const managedReviewPanes = new Set<number>();
+
+  async function spawnWebReviewSession(
+    root: string,
+    _screenLabel: string,
+    clientId: string,
+  ): Promise<ReviewTarget | null> {
+    if (disposed) return null;
+    recordWorkspaceOpen(root, undefined, "codex");
+    const shouldSelect = active < 0;
+    const entry = await materializeEntry({
+      layout: null,
+      cwds: [root],
+      workspacePath: root,
+      agent: "codex",
+      launchCommand: REVIEW_CODEX_LAUNCH_COMMAND,
+      chrome: { name: "Review" },
+      select: shouldSelect,
+      focusOnInit: false,
+    });
+    if (!entry) return null;
+    const paneId = entry.manager.paneIds()[0];
+    if (paneId === undefined) return null;
+    managedReviewPanes.add(paneId);
+    const deadline = Date.now() + 45_000;
+    let readySince = 0;
+    while (!disposed && ownerOf(paneId) === entry) {
+      await poller.poll();
+      syncViews();
+      const candidate = webReviewTargets(clientId).find((c) => c.paneId === paneId);
+      const ready =
+        candidate !== undefined &&
+        !candidate.sessionId.startsWith("process-") &&
+        !candidate.inputPending &&
+        (candidate.phase === "idle" || entry.manager.reviewComposerEmpty?.(paneId) === true);
+      if (ready) {
+        if (!readySince) {
+          readySince = Date.now();
+        } else if (Date.now() - readySince >= 800) {
+          return candidate;
+        }
+      } else {
+        readySince = 0;
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return null;
+  }
+
+  async function closeWebReviewSession(paneId: number): Promise<boolean> {
+    if (!managedReviewPanes.has(paneId)) return false;
+    managedReviewPanes.delete(paneId);
+    const owner = ownerOf(paneId);
+    if (!owner) return false;
+    if (owner.manager.paneCount() <= 1) {
+      const idx = tabs.indexOf(owner);
+      if (idx >= 0) await disposeTab(idx);
+      return idx >= 0;
+    }
+    await owner.manager.closePaneById(paneId);
+    return true;
+  }
+
+  function focusWebReviewSession(paneId: number): boolean {
+    const index = tabs.findIndex((t) => t.manager.paneIds().includes(paneId));
+    if (index < 0) return false;
+    activateForAttention(index, paneId);
+    return true;
   }
 
   async function deliverWebReview(
@@ -2495,14 +2580,16 @@ export function createTabManager(
           pty,
           agentProcessMatchers(settings.value.customAgents),
         );
+        const liveIds = [
+          target.agent === "codex" ? info?.codexSessionId : info?.agySessionId,
+          info?.codexIdentityState !== "locked" ? info?.reviewProcessIdentity : null,
+        ].filter((v): v is string => Boolean(v));
         return (
           ownerOf(id) === owner &&
           info?.kind === "agent" &&
           info.agent === target.agent &&
           info.processId === target.processId &&
-          ((target.agent === "codex" ? info.codexSessionId : info.agySessionId) ||
-            (info.codexIdentityState !== "locked" ? info.reviewProcessIdentity : null)) ===
-            target.sessionId
+          liveIds.includes(target.sessionId)
         );
       },
       drain: async () => {
@@ -2681,6 +2768,9 @@ export function createTabManager(
     unread.delete(entry.key);
     taskPromptTargetByTab.delete(entry.key);
     const live = allPaneIds();
+    for (const id of [...managedReviewPanes]) {
+      if (!live.includes(id)) managedReviewPanes.delete(id);
+    }
     launcher.prune(live);
     activity.prune(live);
     tracker.prune(live);
@@ -4039,6 +4129,9 @@ export function createTabManager(
     refreshWebReviewTargets: () => poller.poll(),
     webReviewTargets,
     deliverWebReview,
+    spawnWebReviewSession,
+    closeWebReviewSession,
+    focusWebReviewSession,
     newTab,
     movePaneToNewWindow,
     adoptIntoNewTab,

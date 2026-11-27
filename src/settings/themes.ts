@@ -257,13 +257,24 @@ export function getPreset(themeId: string): ThemePreset {
   return allPresets().find((preset) => preset.id === themeId) ?? THEME_PRESETS[0];
 }
 
-/** Merge preset with color overrides — returns a new theme, no mutation. */
+const MATRIX_COLORS: Partial<ThemeColors> = {
+  background: "#000000",
+  foreground: "#00ff00",
+  cursor: "#00ff00",
+  selectionBackground: "#004000",
+  green: "#00df00",
+  blue: "#00ff00",
+  brightGreen: "#a1ffb5",
+};
+
+/** Resolve the active palette, including the reversible Matrix override. */
 export function resolveTheme(settings: Settings): ITheme {
-  const preset = getPreset(settings.themeId);
-  const background = settings.colorOverrides.background ?? preset.theme.background;
+  const colors = settings.matrixTheme
+    ? { ...getPreset(DECK_DARK_ID).theme, ...MATRIX_COLORS }
+    : { ...getPreset(settings.themeId).theme, ...settings.colorOverrides };
+  const background = colors.background;
   return {
-    ...preset.theme,
-    ...settings.colorOverrides,
+    ...colors,
     cursorAccent: background,
     // The decoration overview ruler (pane sets overviewRuler.width) paints a
     // separator line down its left edge. xterm defaults that color to #ffffff

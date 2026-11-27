@@ -327,6 +327,7 @@ const EXPECTED_ROWS = [
   // and their absence from this walk is the assertion that Settings no longer
   // reaches them.
   "Appearance",
+  "Matrix theme",
   "Font",
   "Font size",
   "App logo",

@@ -1,3 +1,10 @@
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/JetBrainsMono.ttf") format("truetype");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
 :root {
   /* Theme base vars — set from JS on theme change (app.tsx) */
   --bg: #0a0a0a;
@@ -73,7 +80,8 @@
      be an invitation to leak terminal typography back into native UI.
      Amended 2026-09-03: `--board-font` below is that token, scoped to the
      Agent Board by DL-4.1's amendment. */
-  --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  --ui-font: "JetBrains Mono", ui-monospace, monospace;
+  font-family: var(--ui-font);
 
   /* DL-4.4 names the four standard chrome text sizes (Native balanced,
      2026-08-16); DL-4.5 requires the ladder to live here as variables, once

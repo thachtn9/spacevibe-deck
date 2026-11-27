@@ -1,24 +1,32 @@
+/* oxlint-disable eslint/no-await-in-loop -- Screen session lifecycle and ordered turn delivery must run sequentially. */
 import { ipcMain, type IpcMainInvokeEvent } from "electron";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   reviewReady,
+  sameReviewProcess,
   sameReviewTarget,
   type ReviewCandidate,
+  type ReviewCommandRequest,
   type ReviewDelivery,
+  type ReviewProjectSession,
   type ReviewTarget,
 } from "../../src/lib/web-review";
+import type { HookEventPayload } from "../agent-hooks/hook-server";
 import { ReviewStorage, localReviewUrl, reviewText } from "./storage";
 import { ReviewQueue } from "./queue";
 import { ReviewWindow } from "./window";
 import { createReviewExtensionServer } from "./extension-server";
+import { readCompletedCodexTurn, readLatestCodexTurnId } from "./rollout-reply";
 
 interface Owner {
   label: string;
   rows: ReviewCandidate[];
+  roots: string[];
   at: number;
 }
+
 interface Pending {
   target: ReviewTarget;
   label: string;
@@ -27,6 +35,11 @@ interface Pending {
   submitted: boolean;
   writing: boolean;
   resolve(result: ReviewDelivery): void;
+}
+
+interface PendingCommand {
+  label: string;
+  resolve(result: { ok: boolean; target: ReviewTarget | null; error: string | null }): void;
 }
 
 function validateCandidate(raw: unknown, clientId: string): ReviewCandidate | null {
@@ -74,19 +87,29 @@ export function registerWebReview(deps: {
   verify(target: ReviewTarget, label: string): Promise<boolean>;
   write(label: string, paneId: number, data: string): Promise<unknown> | void;
   emit(label: string, event: string, payload: unknown): boolean;
+  focusWindow?(label: string): void;
+  pickDirectory?(label?: string): Promise<string | null>;
 }) {
   const storage = new ReviewStorage(path.join(deps.userData, "web-review"));
   const owners = new Map<string, Owner>(),
-    pending = new Map<string, Pending>();
+    pending = new Map<string, Pending>(),
+    pendingCommands = new Map<string, PendingCommand>(),
+    screenLocks = new Set<string>();
   let activeTarget: ReviewTarget | null = null;
+  let stopped = false;
+
   function broadcastActive(): void {
     for (const label of new Set([...owners.values()].map((o) => o.label)))
       deps.emit(label, "web-review:active", activeTarget);
   }
+
   const canonical = new Map<string, string>();
   let theme: Record<string, string> = {};
-  const candidates = () =>
-    [...owners.values()].filter((o) => Date.now() - o.at < 8000).flatMap((o) => o.rows);
+
+  const liveOwners = () => [...owners.values()].filter((o) => Date.now() - o.at < 8000);
+  const candidates = () => liveOwners().flatMap((o) => o.rows);
+  const workspaceRoots = () => [...new Set(liveOwners().flatMap((o) => o.roots))];
+
   const ownerFor = (target: ReviewTarget) => {
     const owner = owners.get(target.clientId);
     return owner &&
@@ -95,6 +118,16 @@ export function registerWebReview(deps: {
       ? owner
       : null;
   };
+
+  const pickLiveOwner = (): { clientId: string; owner: Owner } | null => {
+    let best: { clientId: string; owner: Owner } | null = null;
+    for (const [clientId, owner] of owners) {
+      if (Date.now() - owner.at >= 8000) continue;
+      if (!best || owner.at > best.owner.at) best = { clientId, owner };
+    }
+    return best;
+  };
+
   async function verify(target: ReviewTarget): Promise<boolean> {
     const owner = ownerFor(target);
     if (!owner) return false;
@@ -105,6 +138,34 @@ export function registerWebReview(deps: {
       return false;
     }
   }
+
+  function sendCommand(
+    label: string,
+    payload: Omit<ReviewCommandRequest, "commandId">,
+    timeoutMs = 20_000,
+  ): Promise<{ ok: boolean; target: ReviewTarget | null; error: string | null }> {
+    return new Promise((resolve) => {
+      const commandId = randomUUID();
+      const timer = setTimeout(() => {
+        pendingCommands.delete(commandId);
+        resolve({ ok: false, target: null, error: "Deck renderer timed out." });
+      }, timeoutMs);
+      pendingCommands.set(commandId, {
+        label,
+        resolve: (result) => {
+          clearTimeout(timer);
+          pendingCommands.delete(commandId);
+          resolve(result);
+        },
+      });
+      if (!deps.emit(label, "web-review:command", { commandId, ...payload })) {
+        clearTimeout(timer);
+        pendingCommands.delete(commandId);
+        resolve({ ok: false, target: null, error: "Deck window is unavailable." });
+      }
+    });
+  }
+
   const window = new ReviewWindow({
     ...deps,
     storage,
@@ -113,6 +174,7 @@ export function registerWebReview(deps: {
       theme,
     }),
   });
+
   const dispatch = (
     target: ReviewTarget,
     attemptId: string,
@@ -141,6 +203,7 @@ export function registerWebReview(deps: {
       });
       if (!deps.emit(owner.label, "web-review:deliver", { target, attemptId })) finish("waiting");
     });
+
   const queue = new ReviewQueue({
     storage,
     candidates,
@@ -148,22 +211,421 @@ export function registerWebReview(deps: {
     changed: () => window.changed(),
     dispatch,
   });
+
+  function hasBusyTurnOnSession(session: ReviewProjectSession): boolean {
+    return storage
+      .projects()
+      .some(
+        (p) =>
+          p.root === session.root &&
+          p.batches.some((b) => ["dispatching", "working"].includes(b.status)),
+      );
+  }
+
+  async function closeManagedSession(session: ReviewProjectSession): Promise<void> {
+    await storage.removeProjectSession(session.root);
+    const owner = owners.get(session.target.clientId);
+    if (owner && Date.now() - owner.at < 8000) {
+      await sendCommand(owner.label, { action: "close", paneId: session.target.paneId }, 10_000);
+    }
+  }
+
+  async function upgradeConfirmedSessionIds(rows: readonly ReviewCandidate[]): Promise<void> {
+    const confirmed = rows.filter((r) => !r.sessionId.startsWith("process-"));
+    if (!confirmed.length) return;
+    await storage.change((state) => {
+      for (const s of state.projectSessions ?? []) {
+        if (!s.target.sessionId.startsWith("process-")) continue;
+        const match = confirmed.find((c) => sameReviewProcess(c, s.target));
+        if (match) s.target.sessionId = match.sessionId;
+      }
+      for (const p of state.projects) {
+        for (const b of p.batches) {
+          if (!b.target.sessionId.startsWith("process-")) continue;
+          const match = confirmed.find((c) => sameReviewProcess(c, b.target));
+          if (match) b.target.sessionId = match.sessionId;
+        }
+      }
+    });
+  }
+
+  let screenTicking = false;
+  let screenQueued = false;
+
+  async function checkWorkingBatches(): Promise<boolean> {
+    let anyChanged = false;
+    for (const project of storage.projects()) {
+      for (const batch of project.batches) {
+        if (batch.status !== "working") continue;
+        const outcome = await readCompletedCodexTurn({
+          processId: batch.target.processId,
+          sessionId: batch.target.sessionId,
+          previousTurnId: batch.previousTurnId ?? null,
+          deliveredAt: batch.deliveredAt ?? batch.createdAt,
+        });
+        if (outcome) {
+          await storage.edit(project.id, (p) => {
+            const current = p.batches.find((item) => item.id === batch.id);
+            if (!current || current.status !== "working") return;
+            current.turnId = outcome.turnId;
+            current.completedAt = Date.now();
+            if (outcome.kind === "completed") {
+              current.status = "completed";
+              current.message = "Completed by Codex.";
+              current.result = outcome.reply || "Completed the requested changes.";
+            } else {
+              current.status = "failed";
+              current.message = "The agent turn was interrupted.";
+              current.result = outcome.reply || null;
+            }
+          });
+          anyChanged = true;
+          continue;
+        }
+        const age = Date.now() - (batch.deliveredAt ?? batch.createdAt);
+        if (age > 6000 && !ownerFor(batch.target) && !(await verify(batch.target))) {
+          await storage.edit(project.id, (p) => {
+            const current = p.batches.find((item) => item.id === batch.id);
+            if (!current || current.status !== "working") return;
+            current.status = "failed";
+            current.completedAt = Date.now();
+            current.message = "The Codex session closed before completing this request.";
+          });
+          anyChanged = true;
+        }
+      }
+    }
+    return anyChanged;
+  }
+
+  async function processProjectGroup(projectRoot: string): Promise<void> {
+    if (screenLocks.has(projectRoot) || stopped) return;
+    screenLocks.add(projectRoot);
+    try {
+      await storage.load();
+      const project = storage.projects().find((p) => p.root === projectRoot);
+      if (!project) return;
+      const busy = project.batches.some(
+        (b) => b.screenKey && ["dispatching", "working"].includes(b.status),
+      );
+      if (busy) return;
+      const head = project.batches.find(
+        (b) => b.screenKey && ["spawning", "queued"].includes(b.status),
+      );
+      if (!head) return;
+
+      let session = storage.projectSession(projectRoot);
+      if (session) {
+        const alive = Boolean(ownerFor(session.target)) && (await verify(session.target));
+        if (!alive) {
+          await storage.removeProjectSession(projectRoot);
+          session = undefined;
+        }
+      }
+
+      if (!session) {
+        const picked = pickLiveOwner();
+        if (!picked) {
+          await storage.edit(project.id, (p) => {
+            const current = p.batches.find((b) => b.id === head.id);
+            if (current && ["spawning", "queued"].includes(current.status)) {
+              current.status = "queued";
+              current.message = "Keep a Deck window open to start the project session…";
+            }
+          });
+          return;
+        }
+        await storage.edit(project.id, (p) => {
+          const current = p.batches.find((b) => b.id === head.id);
+          if (current && ["spawning", "queued"].includes(current.status)) {
+            current.status = "spawning";
+            current.message = "Starting GPT-6.2-Sol (low · fast) session…";
+          }
+        });
+        const spawned = await sendCommand(
+          picked.owner.label,
+          {
+            action: "spawn",
+            root: projectRoot,
+            clientId: picked.clientId,
+          },
+          95_000,
+        );
+        if (!spawned.ok || !spawned.target) {
+          await storage.edit(project.id, (p) => {
+            const current = p.batches.find((b) => b.id === head.id);
+            if (current && ["spawning", "queued"].includes(current.status)) {
+              current.status = "failed";
+              current.completedAt = Date.now();
+              current.message = spawned.error || "Could not start Codex session for this project.";
+            }
+          });
+          return;
+        }
+        const createdAt = Date.now();
+        const canonicalTarget: ReviewTarget = { ...spawned.target, root: projectRoot };
+        session = {
+          id: randomUUID(),
+          root: projectRoot,
+          target: canonicalTarget,
+          createdAt,
+          lastUsedAt: createdAt,
+        };
+        await storage.upsertProjectSession(session);
+      }
+
+      const candidate = candidates().find((c) => sameReviewTarget(c, session!.target));
+      if (!candidate || !reviewReady(candidate) || !(await verify(candidate))) {
+        await storage.edit(project.id, (p) => {
+          const current = p.batches.find((b) => b.id === head.id);
+          if (current && ["spawning", "queued"].includes(current.status)) {
+            current.status = "queued";
+            current.message = "Waiting for Codex session prompt…";
+          }
+        });
+        return;
+      }
+
+      if (
+        session.target.sessionId.startsWith("process-") &&
+        !candidate.sessionId.startsWith("process-")
+      ) {
+        session = { ...session, target: { ...session.target, sessionId: candidate.sessionId } };
+        await storage.upsertProjectSession(session);
+      }
+
+      const previousTurnId = await readLatestCodexTurnId(candidate.processId, candidate.sessionId);
+      const attemptId = randomUUID();
+      const targetSnapshot: ReviewTarget = { ...candidate, root: projectRoot };
+      const prompt = await storage.prepare(project, { ...head, target: targetSnapshot });
+
+      const reserved = await storage.edit(project.id, (p) => {
+        const current = p.batches.find((b) => b.id === head.id);
+        if (!current || !["spawning", "queued"].includes(current.status)) return false;
+        current.status = "dispatching";
+        current.attemptId = attemptId;
+        current.target = targetSnapshot;
+        current.previousTurnId = previousTurnId;
+        current.message = "Sending request to Codex…";
+        return true;
+      });
+      if (!reserved) return;
+
+      let outcome: ReviewDelivery = "uncertain";
+      try {
+        outcome = stopped ? "waiting" : await dispatch(candidate, attemptId, prompt);
+      } catch {
+        outcome = "uncertain";
+      }
+
+      if (outcome === "sent") {
+        const usedAt = Date.now();
+        await storage.upsertProjectSession({ ...session, lastUsedAt: usedAt });
+        await storage.edit(project.id, (p) => {
+          const current = p.batches.find((b) => b.id === head.id);
+          if (!current) return;
+          current.status = "working";
+          current.deliveredAt = usedAt;
+          current.message = "Codex is implementing your request…";
+        });
+      } else if (outcome === "waiting") {
+        await storage.edit(project.id, (p) => {
+          const current = p.batches.find((b) => b.id === head.id);
+          if (!current) return;
+          current.status = "queued";
+          current.attemptId = null;
+          current.deliveredAt = null;
+          current.message = "Waiting for Codex composer to clear…";
+        });
+      } else if (outcome === "target-changed") {
+        await storage.removeProjectSession(projectRoot);
+        await storage.edit(project.id, (p) => {
+          const current = p.batches.find((b) => b.id === head.id);
+          if (!current) return;
+          current.status = "queued";
+          current.attemptId = null;
+          current.deliveredAt = null;
+          current.message = "Session changed; opening a fresh project session…";
+        });
+      } else {
+        await storage.edit(project.id, (p) => {
+          const current = p.batches.find((b) => b.id === head.id);
+          if (!current) return;
+          current.status = outcome;
+          current.deliveredAt = Date.now();
+          current.message =
+            outcome === "staged"
+              ? "Inserted into Codex composer but not submitted. Check Deck before retrying."
+              : "Delivery could not be confirmed. Check Deck before retrying.";
+        });
+      }
+    } finally {
+      screenLocks.delete(projectRoot);
+    }
+  }
+
+  async function tickScreenRequests(): Promise<void> {
+    if (stopped) return;
+    if (screenTicking) {
+      screenQueued = true;
+      return;
+    }
+    screenTicking = true;
+    try {
+      do {
+        screenQueued = false;
+        await storage.load();
+        const completedAny = await checkWorkingBatches();
+        const roots = new Set<string>();
+        for (const p of storage.projects()) {
+          if (p.batches.some((b) => b.screenKey && ["spawning", "queued"].includes(b.status))) {
+            roots.add(p.root);
+          }
+        }
+        for (const projectRoot of roots) {
+          await processProjectGroup(projectRoot);
+        }
+        if (completedAny) window.changed();
+      } while (screenQueued && !stopped);
+    } catch (error) {
+      console.warn("Web Review project coordinator error:", error);
+    } finally {
+      screenTicking = false;
+      syncTimers();
+    }
+  }
+
+  function noteHook(paneId: number, payload: HookEventPayload): void {
+    if (stopped || payload.agent !== "codex") return;
+    void (async () => {
+      await storage.load();
+      if (payload.sessionId && !payload.sessionId.startsWith("process-")) {
+        await storage.change((state) => {
+          for (const s of state.projectSessions ?? []) {
+            if (s.target.paneId === paneId && s.target.sessionId.startsWith("process-")) {
+              s.target.sessionId = payload.sessionId;
+            }
+          }
+          for (const p of state.projects) {
+            for (const b of p.batches) {
+              if (b.target.paneId === paneId && b.target.sessionId.startsWith("process-")) {
+                b.target.sessionId = payload.sessionId;
+              }
+            }
+          }
+        });
+      }
+      let touched = false;
+      for (const project of storage.projects()) {
+        for (const batch of project.batches) {
+          if (batch.status !== "working") continue;
+          const matchesPane =
+            batch.target.paneId === paneId &&
+            (batch.target.sessionId === payload.sessionId ||
+              batch.target.sessionId.startsWith("process-"));
+          if (!matchesPane) continue;
+          if (payload.event === "UserPromptSubmit" && payload.turnId) {
+            await storage.edit(project.id, (p) => {
+              const current = p.batches.find((item) => item.id === batch.id);
+              if (current && current.status === "working") current.turnId = payload.turnId ?? null;
+            });
+          } else if (payload.event === "Stop" || payload.event === "Interrupt") {
+            if (payload.turnId && batch.previousTurnId && payload.turnId === batch.previousTurnId) {
+              continue;
+            }
+            let reply = payload.fullMessage ?? payload.message ?? null;
+            if (!reply) {
+              const fromRollout = await readCompletedCodexTurn({
+                processId: batch.target.processId,
+                sessionId: payload.sessionId || batch.target.sessionId,
+                previousTurnId: batch.previousTurnId ?? null,
+                deliveredAt: batch.deliveredAt ?? batch.createdAt,
+              });
+              reply = fromRollout?.reply ?? null;
+            }
+            await storage.edit(project.id, (p) => {
+              const current = p.batches.find((item) => item.id === batch.id);
+              if (!current || current.status !== "working") return;
+              current.turnId = payload.turnId ?? current.turnId ?? null;
+              current.completedAt = Date.now();
+              if (payload.event === "Stop") {
+                current.status = "completed";
+                current.message = "Completed by Codex.";
+                current.result = reply || "Completed the requested changes.";
+              } else {
+                current.status = "failed";
+                current.message = "The agent turn was interrupted.";
+                current.result = reply;
+              }
+            });
+            touched = true;
+          }
+        }
+      }
+      if (touched) {
+        changed();
+        void tickScreenRequests();
+      }
+    })().catch((error) => console.warn("Web Review hook handling failed:", error));
+  }
+
   const extension = createReviewExtensionServer({
     port: deps.extensionPort,
     storage,
     candidates,
+    workspaceRoots,
     verify,
-    changed,
+    changed: () => {
+      changed();
+      void tickScreenRequests();
+    },
     active: () => activeTarget,
     dispatch: (target, attemptId, prompt) =>
       activeTarget && sameReviewTarget(activeTarget, target)
         ? dispatch(target, attemptId, prompt)
         : Promise.resolve("target-changed"),
+    pickDirectory: async () => {
+      const picked = pickLiveOwner();
+      return (await deps.pickDirectory?.(picked?.owner.label)) ?? null;
+    },
+    resetProjectSession: async (root) => {
+      const canonicalRoot = await realpath(root);
+      const existing = storage.projectSession(canonicalRoot);
+      if (!existing) return false;
+      if (hasBusyTurnOnSession(existing)) {
+        throw new Error("Wait for the active request in this project to finish before resetting.");
+      }
+      await closeManagedSession(existing);
+      return true;
+    },
+    focusSession: async ({ root, paneId }) => {
+      await storage.load();
+      let targetPaneId = typeof paneId === "number" && paneId > 0 ? paneId : null;
+      let targetClientId: string | null = null;
+      if (!targetPaneId && root) {
+        const canonicalRoot = await realpath(root).catch(() => root);
+        const existing = storage.projectSession(canonicalRoot);
+        if (existing) {
+          targetPaneId = existing.target.paneId;
+          targetClientId = existing.target.clientId;
+        }
+      }
+      if (!targetPaneId) return false;
+      const owner =
+        (targetClientId ? owners.get(targetClientId) : undefined) ??
+        liveOwners().find((o) => o.rows.some((r) => r.paneId === targetPaneId));
+      if (!owner) return false;
+      const res = await sendCommand(owner.label, { action: "focus", paneId: targetPaneId }, 8000);
+      if (res.ok) deps.focusWindow?.(owner.label);
+      return res.ok;
+    },
   });
+
   ipcMain.handle("web_review_active", (event) => {
     deps.labelOf(event);
     return activeTarget && ownerFor(activeTarget) ? activeTarget : null;
   });
+
   ipcMain.handle("web_review_activate", async (event, { paneId }) => {
     const label = deps.labelOf(event);
     if (paneId === null) {
@@ -182,13 +644,67 @@ export function registerWebReview(deps: {
     broadcastActive();
     return activeTarget;
   });
+
+  ipcMain.handle("web_review_command_result", (event, { commandId, ok, target, error }) => {
+    const label = deps.labelOf(event);
+    const pendingCmd = pendingCommands.get(String(commandId));
+    if (!pendingCmd || pendingCmd.label !== label) return;
+    pendingCmd.resolve({
+      ok: ok === true,
+      target: target && typeof target === "object" ? (target as ReviewTarget) : null,
+      error: typeof error === "string" ? error : null,
+    });
+  });
+
+  let tickTimer: ReturnType<typeof setInterval> | undefined;
+  let screenTimer: ReturnType<typeof setInterval> | undefined;
+
+  function syncTimers(): void {
+    const hasLegacyQueued = storage
+      .projects()
+      .some((p) => p.batches.some((b) => !b.screenKey && b.status === "queued"));
+    if (hasLegacyQueued && !tickTimer)
+      tickTimer = setInterval(() => void queue.tick().catch((e) => window.fail(e)), 2000);
+    if (!hasLegacyQueued && tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = undefined;
+    }
+
+    const hasActiveScreenWork = storage
+      .projects()
+      .some((p) =>
+        p.batches.some((b) => ["spawning", "queued", "dispatching", "working"].includes(b.status)),
+      );
+    if (hasActiveScreenWork && !screenTimer) {
+      screenTimer = setInterval(() => void tickScreenRequests(), 1500);
+    }
+    if (!hasActiveScreenWork && screenTimer) {
+      clearInterval(screenTimer);
+      screenTimer = undefined;
+    }
+  }
+
+  function changed(): void {
+    window.changed();
+    syncTimers();
+    const hasLegacyQueued = storage
+      .projects()
+      .some((p) => p.batches.some((b) => !b.screenKey && b.status === "queued"));
+    if (hasLegacyQueued) void queue.tick().catch((e) => window.fail(e));
+  }
+
   void storage
     .load()
-    .then(changed)
+    .then(async () => {
+      changed();
+      void tickScreenRequests();
+    })
     .catch((error) => console.warn("Browser review storage unavailable", error));
+
   void extension
     .start()
     .catch((error) => console.warn("Browser extension bridge unavailable", error));
+
   ipcMain.handle("web_review_pairing", (event) => {
     projectFor(event);
     return extension.pairing();
@@ -197,24 +713,14 @@ export function registerWebReview(deps: {
     projectFor(event);
     return extension.revoke();
   });
-  let tickTimer: ReturnType<typeof setInterval> | undefined;
-  function changed(): void {
-    window.changed();
-    const queued = storage.projects().some((p) => p.batches.some((b) => b.status === "queued"));
-    if (queued && !tickTimer)
-      tickTimer = setInterval(() => void queue.tick().catch((e) => window.fail(e)), 2000);
-    if (!queued && tickTimer) {
-      clearInterval(tickTimer);
-      tickTimer = undefined;
-    }
-    if (queued) void queue.tick().catch((e) => window.fail(e));
-  }
+
   function projectFor(event: IpcMainInvokeEvent, id?: unknown) {
     const project = window.assert(event);
     if (id !== undefined && id !== project.id)
       throw new Error("The open source changed. Retry in the correct project.");
     return project;
   }
+
   function targetFor(projectRoot: string, key: unknown): ReviewTarget {
     const selected = candidates().find(
       (c) => `${c.clientId}:${c.paneId}` === key && c.root === projectRoot,
@@ -232,7 +738,8 @@ export function registerWebReview(deps: {
     await window.open(project, configure === true);
     changed();
   });
-  ipcMain.handle("web_review_publish", async (event, { clientId, rows, colors }) => {
+
+  ipcMain.handle("web_review_publish", async (event, { clientId, rows, colors, roots }) => {
     const label = deps.labelOf(event);
     if (
       typeof clientId !== "string" ||
@@ -256,9 +763,25 @@ export function registerWebReview(deps: {
         /* A closing or transferred pane is not a target. */
       }
     }
+    const validRoots: string[] = [];
+    if (Array.isArray(roots)) {
+      for (const rawRoot of roots.slice(0, 128)) {
+        if (typeof rawRoot !== "string" || !path.isAbsolute(rawRoot)) continue;
+        try {
+          if (!canonical.has(rawRoot)) {
+            if (canonical.size > 512) canonical.clear();
+            canonical.set(rawRoot, await realpath(rawRoot));
+          }
+          validRoots.push(canonical.get(rawRoot)!);
+        } catch {
+          /* Ignore missing recent directories */
+        }
+      }
+    }
     for (const [id, owner] of owners)
       if (owner.label === label && id !== clientId) owners.delete(id);
-    owners.set(clientId, { label, rows: valid, at: Date.now() });
+    owners.set(clientId, { label, rows: valid, roots: validRoots, at: Date.now() });
+    await upgradeConfirmedSessionIds(valid);
     if (activeTarget && !ownerFor(activeTarget)) {
       activeTarget = null;
       broadcastActive();
@@ -282,12 +805,15 @@ export function registerWebReview(deps: {
         ),
       ) as Record<string, string>;
     changed();
+    void tickScreenRequests();
   });
+
   ipcMain.handle("web_review_forget", (event, { clientId }) => {
     const label = deps.labelOf(event);
     if (owners.get(clientId)?.label === label) owners.delete(clientId);
     window.changed();
   });
+
   ipcMain.handle("web_review_write", async (event, { attemptId, stage }) => {
     const label = deps.labelOf(event),
       p = pending.get(attemptId);
@@ -312,6 +838,7 @@ export function registerWebReview(deps: {
       p.writing = false;
     }
   });
+
   ipcMain.handle("web_review_result", (event, { attemptId, outcome }) => {
     const label = deps.labelOf(event),
       p = pending.get(attemptId);
@@ -333,6 +860,7 @@ export function registerWebReview(deps: {
             : allowed,
     );
   });
+
   ipcMain.handle("web_review_state", (event) => {
     projectFor(event);
     return window.state();
@@ -492,18 +1020,26 @@ export function registerWebReview(deps: {
     return `data:image/png;base64,${image.toString("base64")}`;
   });
   return {
+    noteHook,
     hasWindow: () => window.hasWindow(),
     closeForQuit: () => window.closeForQuit(),
     flush: () => storage.flush(),
     dispose() {
+      stopped = true;
       extension.stop();
       queue.stop();
       if (tickTimer) clearInterval(tickTimer);
+      if (screenTimer) clearInterval(screenTimer);
       for (const p of pending.values()) p.resolve("uncertain");
+      for (const cmd of pendingCommands.values())
+        cmd.resolve({ ok: false, target: null, error: "Deck is closing." });
       window.dispose();
     },
     forgetWindow(label: string) {
       for (const [id, o] of owners) if (o.label === label) owners.delete(id);
+      for (const [, cmd] of pendingCommands) {
+        if (cmd.label === label) cmd.resolve({ ok: false, target: null, error: "Window closed." });
+      }
       window.changed();
     },
   };

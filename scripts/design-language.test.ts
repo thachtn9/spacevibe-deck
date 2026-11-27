@@ -66,7 +66,12 @@ const OPTICAL_TRACKING_SELECTORS = new Set([".settings-screen__title"]);
  * tracking only, this list exempts BOTH regexes the scan rejects on one
  * branch. A second selector here is an edit to DL-4.3 first.
  */
-const LABEL_TREATMENT_SELECTORS = new Set([".board-label"]);
+const LABEL_TREATMENT_SELECTORS = new Set([
+  ".board-label",
+  "[data-matrix-theme] .sidebar-brand",
+  "[data-matrix-theme] .asr-cluster__name",
+  "[data-matrix-theme] .asr-rail :is(.rail-quota__head, .rail-quota__cost-head) h2",
+]);
 /**
  * DL-20.1's closed radius scale, plus the two shapes it names as shapes rather
  * than scale values (the circle and the capsule) and the square corner. A

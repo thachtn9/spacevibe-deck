@@ -30,8 +30,14 @@ export function AppearanceSection() {
   return (
     <div class="appearance-studio">
       <div class="appearance-studio__controls">
-        <SettingsGroup title="Color mode" description="Choose a light or dark workspace.">
+        <SettingsGroup title="Color mode" description="Choose the base appearance for Deck.">
           <ThemeModeSelector presentation="cards" />
+          <ToggleRow
+            label="Matrix theme"
+            desc="Use black and green across Deck"
+            checked={current.matrixTheme}
+            onToggle={() => updateSettings({ matrixTheme: !current.matrixTheme })}
+          />
         </SettingsGroup>
         <SettingsGroup title="Terminal text" description="Shared with the built-in editor.">
           <FontRow

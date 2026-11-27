@@ -35,6 +35,7 @@ export interface HookEventPayload {
   readonly sessionId: string;
   readonly cwd: string | null;
   readonly message: string | null;
+  readonly fullMessage?: string | null;
   readonly detail: string | null;
   readonly receivedAt: number;
 }
@@ -82,6 +83,7 @@ export function createHookServer(deps: HookServerDeps): HookServer {
       sessionId: post.sessionId,
       cwd: post.cwd,
       message: post.message,
+      ...(post.fullMessage === undefined ? {} : { fullMessage: post.fullMessage }),
       detail: post.detail,
       receivedAt: now(),
     });

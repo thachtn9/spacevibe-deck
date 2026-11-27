@@ -203,7 +203,7 @@
 .rail-quota__row {
   box-sizing: border-box;
   display: grid;
-  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.8fr);
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.65fr);
   align-items: start;
   gap: 8px;
   width: 100%;
@@ -231,6 +231,19 @@
 
 .rail-quota__row:hover:not(:disabled) {
   background: var(--state-hover-bg);
+}
+
+.rail-quota__row-account {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rail-quota__row-glyph {
+  width: 14px;
+  height: 14px;
+  flex: none;
 }
 
 .rail-quota__row-name {

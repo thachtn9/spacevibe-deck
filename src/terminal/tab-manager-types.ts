@@ -336,6 +336,13 @@ export interface TabManager {
     attemptId: string,
     clientId: string,
   ): Promise<ReviewDelivery>;
+  spawnWebReviewSession?(
+    root: string,
+    screenLabel: string,
+    clientId: string,
+  ): Promise<ReviewTarget | null>;
+  closeWebReviewSession?(paneId: number): Promise<boolean>;
+  focusWebReviewSession?(paneId: number): boolean;
   /**
    * Paste `text` into `paneId`, then submit only when the triple gate still
    * holds (spec §7). Never throws: a failed gate degrades to `"pasted"`, a

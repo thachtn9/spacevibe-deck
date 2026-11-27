@@ -50,7 +50,7 @@ Percentages are remaining allowance. Both surfaces share a 30-second poll;
 the dock no longer starts token-history scans or agent allowance collectors.
 The left sidebar splits folder-tree and quota space with independent scrolling. Its Quota
 footer icon persists `railQuotaOpen` separately from the right dock; Session history is right-only.
-The left quota region shows only Codex; the right dock retains both Codex and AGY.
+The left quota region shows Codex and AGY Ultra accounts without Agent cost; the right dock retains both Codex and AGY.
 Left account rows place names beside two slim, labelled remaining-quota bars (5h above, 1w
 below), with percentages always visible. The sidebar has no provider heading or account count.
 Reset labels replace the exhausted window's bar on the same line only at zero
@@ -145,18 +145,18 @@ Browser Review runs in the unpacked Chrome Manifest V3 extension under extension
 A dedicated authenticated bridge binds 127.0.0.1:43129, separate from Deck Remote. The extension
 connects without a pairing code using its pinned public Chrome identity and a private bridge token;
 ordinary web origins cannot connect. The Chrome side panel and folder pairing entry are retired.
-Right-click a live rail session to select the single Active Browser Review target. Keep its exact
-conversation/process/pane identity; Linux shared-daemon clients may use a tty-bound PID
-generation for Browser Review only, never for resume or account switching; replacing or restarting it requires selecting Active again.
-The movable top-center toolbar's Send submits saved comments for the current page immediately.
-Allow Browser Review sends while agents are working; submitted requests belong to the CLI.
-Reject unsent composer drafts and approval prompts without queueing. Reserve batch and write identities
-before terminal side effects; retry the same batch after a lost reply, never replay uncertain or
-partially pasted input. Drafts remain in Chrome until confirmed sent. Dismiss delivery requires
-checking the agent first. Extension requests cannot read arbitrary files or write arbitrary text.
-Capture URL, viewport, DOM evidence and screenshots together; React/Angular hints are optional
-and untrusted. The annotation UI uses a compact neutral-dark toolbar and comment popup with
-14px input text, thin selection outlines and numbered pins. Rebuild the shared collector with
+The movable top-center toolbar lets the user select and persist a local project folder per web
+origin (with a native Deck folder picker option) and omits any bulk Send button. Each element or
+region comment popover sends a single request directly via Send (replacing Save). Deck routes each
+request to a single background Codex session per `projectRoot`, reusing that live session across
+all pages of the project with no time-based expiry until closed or reset. Newly created review
+sessions always launch `cli-codex -m gpt-6.2-sol -c 'model_reasoning_effort="low"' -c 'service_tier="fast"' -c tui.animations=false`
+without stealing window focus. Multiple requests for the same project queue sequentially on that
+session. Numbered pins show live loading indicators on the web page until Codex finishes its turn
+(tracked via Codex Stop/Interrupt hooks and rollout JSONL fallback), then return the full assistant
+reply directly to the extension's result popover. Extension requests cannot read arbitrary files or
+write arbitrary text. Capture URL, viewport, DOM evidence and screenshots together; React/Angular
+hints are optional and untrusted. Rebuild the shared collector with
 node scripts/build-review-extension.mjs after changing electron/web-review/inject.ts.
 Test browser and Electron with scratch profiles only.
 

@@ -39,6 +39,7 @@ const SESSION_ID_SAFE = /^[A-Za-z0-9._-]{1,128}$/;
 /** Event names are CLI identifiers: letters only, bounded. */
 const EVENT_NAME_SAFE = /^[A-Za-z]{1,64}$/;
 const TEXT_MAX = 2000;
+const FULL_TEXT_MAX = 16_000;
 
 export interface HookRequestHead {
   readonly method: string | undefined;
@@ -56,6 +57,8 @@ export interface HookPost {
   readonly cwd: string | null;
   /** `last_assistant_message` on `Stop`, first line, capped. */
   readonly message: string | null;
+  /** Multi-line `last_assistant_message` on `Stop` for main-owned review replies, capped. */
+  readonly fullMessage?: string | null;
   /** `notification_type` / matcher on `Notification`, `tool_name` on `PermissionRequest`. */
   readonly detail: string | null;
 }
@@ -133,6 +136,13 @@ function optionalText(value: unknown): string | null {
   return typeof value === "string" && value.trim() !== "" ? firstLine(value) : null;
 }
 
+function optionalFullText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.replace(/\r\n/g, "\n").trim();
+  if (!trimmed) return null;
+  return trimmed.length > FULL_TEXT_MAX ? `${trimmed.slice(0, FULL_TEXT_MAX - 1)}…` : trimmed;
+}
+
 /**
  * The body, once buffered under the cap. Returns the flat post the renderer
  * receives, or null for anything that is not the shape a CLI hook writes.
@@ -181,6 +191,7 @@ export function parseHookBody(
     optionalText(node.matcher) ??
     optionalText(node.tool_name) ??
     null;
+  const fullMessage = agent === "codex" ? optionalFullText(node.last_assistant_message) : null;
   return {
     ...(agent === "codex"
       ? { agent, ...(typeof node.turn_id === "string" ? { turnId: node.turn_id } : {}) }
@@ -190,6 +201,7 @@ export function parseHookBody(
     sessionId,
     cwd: typeof node.cwd === "string" && node.cwd !== "" ? node.cwd : null,
     message: optionalText(node.last_assistant_message),
+    ...(fullMessage !== null ? { fullMessage } : {}),
     detail,
   };
 }

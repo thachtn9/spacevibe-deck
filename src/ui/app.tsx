@@ -1049,7 +1049,9 @@ export function App({ boot = { kind: "normal" } }: { boot?: BootMode } = {}) {
   useSignalEffect(() => {
     const current = settings.value;
     tabsRef.current?.applySettings(current);
-    applyThemeVars(document.documentElement.style, resolveTheme(current));
+    const root = document.documentElement;
+    root.toggleAttribute("data-matrix-theme", current.matrixTheme);
+    applyThemeVars(root.style, resolveTheme(current));
   });
 
   /**

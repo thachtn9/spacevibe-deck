@@ -26,48 +26,208 @@ async function api(route, payload, reconnect = true) {
   return value;
 }
 
-let preparedActive = null;
-async function prepareActive() {
-  const state = await api("/state");
-  preparedActive = state.active || null;
-  return state;
+function normalizeScreenKey(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const pathname =
+      parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : parsed.pathname || "/";
+    let hashRoute = "";
+    if (parsed.hash.startsWith("#/") || parsed.hash.startsWith("#!/")) {
+      const rawHash = parsed.hash.replace(/^#!?/, "").split("?")[0].trim();
+      if (rawHash) hashRoute = rawHash.length > 1 ? rawHash.replace(/\/+$/, "") : rawHash;
+    }
+    return `${parsed.origin}${pathname}${hashRoute ? `#${hashRoute}` : ""}`;
+  } catch {
+    return rawUrl || "";
+  }
 }
 
-async function sendNotes(url) {
-  const { notes = [], pendingBatch } = await chrome.storage.local.get(["notes", "pendingBatch"]);
-  let batch = pendingBatch;
-  if (!batch) {
-    const target = preparedActive || (await prepareActive()).active;
-    if (!target)
-      throw new Error(
-        "In Deck, right-click an agent session and select Set active for Browser Review.",
-      );
-    const annotations = notes.filter((n) => n.capture?.url === url);
-    if (!annotations.length) throw new Error("Add a comment on this page first.");
-    const t = target;
-    batch = {
-      id: crypto.randomUUID(),
-      root: t.root,
-      clientId: t.clientId,
-      paneId: t.paneId,
-      sessionId: t.sessionId,
-      annotations,
+async function rememberLocalRoot(origin, root) {
+  if (!root) return;
+  const stored = await chrome.storage.local.get(["originRoots"]);
+  const originRoots = { ...(stored.originRoots || {}) };
+  if (origin && /^https?:\/\//i.test(origin)) {
+    originRoots[new URL(origin).origin] = root;
+  }
+  await chrome.storage.local.set({ originRoots, lastRoot: root });
+}
+
+async function buildPageState(pageUrl) {
+  const local = await chrome.storage.local.get(["originRoots", "lastRoot", "failedRequests"]);
+  const localOrigins = local.originRoots || {};
+  const failedList = Array.isArray(local.failedRequests) ? local.failedRequests : [];
+  let origin = "";
+  const screenKey = normalizeScreenKey(pageUrl);
+  try {
+    origin = new URL(pageUrl).origin;
+  } catch {}
+
+  try {
+    const remote = await api("/state?url=" + encodeURIComponent(pageUrl || ""));
+    const mergedOrigins = { ...(remote.savedOrigins || {}), ...localOrigins };
+    const selectedRoot =
+      (origin && mergedOrigins[origin]) ||
+      local.lastRoot ||
+      remote.resolvedRoot ||
+      remote.lastRoot ||
+      remote.roots?.[0] ||
+      "";
+    const roots = [
+      ...new Set([
+        ...(selectedRoot ? [selectedRoot] : []),
+        ...(remote.roots || []),
+        ...Object.values(mergedOrigins),
+      ]),
+    ];
+
+    const remoteIds = new Set((remote.requests || []).map((r) => r.id));
+    const localFailedForScreen = failedList
+      .filter((f) => f.screenKey === screenKey && !remoteIds.has(f.id))
+      .map((f) => ({
+        id: f.id,
+        root: f.root,
+        screenKey: f.screenKey,
+        status: "failed",
+        message: f.error || "Could not reach Deck. Click Retry.",
+        result: null,
+        createdAt: f.createdAt,
+        comment: f.annotation.comment,
+        annotation: {
+          id: f.annotation.id,
+          comment: f.annotation.comment,
+          steps: f.annotation.steps,
+          capture: f.annotation.capture,
+        },
+        canRetry: true,
+      }));
+
+    const currentSession =
+      (remote.projectSessions || []).find((s) => s.root === selectedRoot) ||
+      remote.currentSession ||
+      null;
+
+    return {
+      connected: true,
+      roots,
+      selectedRoot,
+      currentSession,
+      requests: [...(remote.requests || []), ...localFailedForScreen],
     };
-    await chrome.storage.local.set({ pendingBatch: batch });
+  } catch (error) {
+    const selectedRoot = (origin && localOrigins[origin]) || local.lastRoot || "";
+    const roots = [
+      ...new Set([...(selectedRoot ? [selectedRoot] : []), ...Object.values(localOrigins)]),
+    ];
+    const localFailedForScreen = failedList
+      .filter((f) => f.screenKey === screenKey)
+      .map((f) => ({
+        id: f.id,
+        root: f.root,
+        screenKey: f.screenKey,
+        status: "failed",
+        message: f.error || "Deck is offline. Open Deck and click Retry.",
+        result: null,
+        createdAt: f.createdAt,
+        comment: f.annotation.comment,
+        annotation: {
+          id: f.annotation.id,
+          comment: f.annotation.comment,
+          steps: f.annotation.steps,
+          capture: f.annotation.capture,
+        },
+        canRetry: true,
+      }));
+    return {
+      connected: false,
+      roots,
+      selectedRoot,
+      currentSession: null,
+      requests: localFailedForScreen,
+      error: error.message,
+    };
   }
-  const result = await api("/batch", batch);
-  if (result.status === "sent") {
-    const sent = new Set(batch.annotations.map((n) => n.id));
-    const latest = await chrome.storage.local.get("notes");
+}
+
+async function captureAndSend(tabId, rawPayload) {
+  if (locks.has(tabId)) throw new Error("Capture already in progress.");
+  locks.add(tabId);
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.active || !/^https?:\/\//.test(tab.url || ""))
+      throw new Error("Keep the web app tab active while sending.");
+    const parsed = JSON.parse(rawPayload);
+    const root = String(parsed.root || "").trim();
+    if (!root) throw new Error("Select a project folder first.");
+    const comment = String(parsed.comment || "")
+      .trim()
+      .slice(0, 8000);
+    if (!comment) throw new Error("Write a request before sending.");
+    const steps = typeof parsed.steps === "string" ? parsed.steps.slice(0, 4000) : "";
+    const capture = { ...parsed };
+    delete capture.comment;
+    delete capture.steps;
+    delete capture.root;
+
+    if (capture.url !== tab.url) throw new Error("The page changed. Select again.");
+
+    await rememberLocalRoot(new URL(capture.url).origin, root);
+
+    const requestId = crypto.randomUUID();
+    const annotation = {
+      id: crypto.randomUUID(),
+      capture,
+      image: "",
+      comment,
+      steps,
+    };
+    const screenKey = normalizeScreenKey(capture.url);
+
+    try {
+      const response = await api("/request", { id: requestId, root, annotation });
+      return response;
+    } catch (err) {
+      const { failedRequests = [] } = await chrome.storage.local.get("failedRequests");
+      const trimmed = failedRequests.slice(-9);
+      trimmed.push({
+        id: requestId,
+        root,
+        screenKey,
+        createdAt: Date.now(),
+        error: err.message,
+        annotation,
+      });
+      await chrome.storage.local.set({ failedRequests: trimmed });
+      throw err;
+    }
+  } finally {
+    locks.delete(tabId);
+  }
+}
+
+async function retryFailedRequest(id) {
+  const { failedRequests = [] } = await chrome.storage.local.get("failedRequests");
+  const entry = failedRequests.find((f) => f.id === id);
+  if (!entry) throw new Error("Request is no longer stored for retry.");
+  const response = await api("/request", {
+    id: entry.id,
+    root: entry.root,
+    annotation: entry.annotation,
+  });
+  await chrome.storage.local.set({
+    failedRequests: failedRequests.filter((f) => f.id !== id),
+  });
+  return response;
+}
+
+async function dismissRequest(id) {
+  const { failedRequests = [] } = await chrome.storage.local.get("failedRequests");
+  if (failedRequests.some((f) => f.id === id)) {
     await chrome.storage.local.set({
-      notes: (latest.notes || []).filter((n) => !sent.has(n.id)),
-      pendingBatch: null,
+      failedRequests: failedRequests.filter((f) => f.id !== id),
     });
-  } else if (result.status === "cancelled") {
-    await chrome.storage.local.set({ pendingBatch: null });
-    throw new Error(result.message);
   }
-  return result;
+  await api("/dismiss-request", { id }).catch(() => {});
+  return { ok: true };
 }
 
 async function active() {
@@ -80,116 +240,60 @@ async function active() {
 async function handle(message, sender) {
   const ownPage = sender.url?.startsWith(chrome.runtime.getURL(""));
   if (!ownPage && sender.tab) {
-    if (["status", "send", "dismiss"].includes(message.type)) {
-      if (sender.frameId !== 0) throw new Error("Top frame required.");
-      if (message.type === "status") {
-        const state = await prepareActive();
-        const { pendingBatch } = await chrome.storage.local.get("pendingBatch");
-        return { active: state.active?.label || "", ready: state.ready, pending: !!pendingBatch };
-      }
-      const tab = await chrome.tabs.get(sender.tab.id);
-      if (!tab.active || tab.url !== sender.url) throw new Error("Keep the review page active.");
-      if (message.type === "send") return sendNotes(tab.url);
-      const { pendingBatch } = await chrome.storage.local.get("pendingBatch");
-      if (pendingBatch) await api("/cancel", { id: pendingBatch.id });
-      await chrome.storage.local.set({ pendingBatch: null });
-      return {};
+    if (sender.frameId !== 0) throw new Error("Top frame required.");
+
+    if (message.type === "page_state") {
+      return buildPageState(message.url || sender.url || "");
     }
-    if (message.type === "get_notes") {
-      const { notes = [] } = await chrome.storage.local.get("notes");
-      return { notes: notes.filter((n) => n.capture?.url === sender.url) };
+    if (message.type === "send_request") {
+      return captureAndSend(sender.tab.id, message.raw);
     }
-    if (message.type === "edit" || message.type === "remove") {
-      if (sender.frameId !== 0) throw new Error("Top frame required.");
-      const { notes = [], pendingBatch } = await chrome.storage.local.get([
-        "notes",
-        "pendingBatch",
-      ]);
-      if (pendingBatch) throw new Error("Resolve the pending delivery before editing comments.");
-      const note = notes.find((n) => n.id === message.id && n.capture?.url === sender.url);
-      if (!note) throw new Error("Comment unavailable on this page.");
-      if (message.type === "remove") {
-        await chrome.storage.local.set({ notes: notes.filter((n) => n !== note) });
-      } else {
-        note.comment = String(message.comment || "").slice(0, 8000);
-        await chrome.storage.local.set({ notes });
-      }
-      return {};
+    if (message.type === "retry_request") {
+      return retryFailedRequest(message.id);
     }
-    if (message.type !== "capture" || sender.frameId !== 0 || locks.has(sender.tab.id)) return;
-    locks.add(sender.tab.id);
-    try {
-      const tab = await chrome.tabs.get(sender.tab.id);
-      if (!tab.active || !/^https?:\/\//.test(tab.url || ""))
-        throw new Error("Keep the selected tab active while capturing.");
-      await prepareActive();
-      const capture = JSON.parse(message.raw);
-      if (capture.url !== tab.url) throw new Error("The page changed. Select again.");
-      const geometry = async () =>
-        (
-          await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: () => JSON.stringify([location.href, innerWidth, innerHeight, scrollX, scrollY]),
-          })
-        )[0].result;
-      const expected = JSON.stringify([
-        capture.url,
-        capture.viewport.width,
-        capture.viewport.height,
-        capture.viewport.scrollX,
-        capture.viewport.scrollY,
-      ]);
-      if ((await geometry()) !== expected) throw new Error("The page moved. Select again.");
-      const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-      if ((await geometry()) !== expected || !(await chrome.tabs.get(tab.id)).active)
-        throw new Error("The page changed during capture. Select again.");
-      const { notes = [] } = await chrome.storage.local.get("notes");
-      if (notes.length >= 20)
-        throw new Error("Send or remove your 20 draft comments before adding more.");
-      const noteComment = typeof message.comment === "string" ? message.comment.slice(0, 8000) : "";
-      const noteSteps = typeof message.steps === "string" ? message.steps.slice(0, 4000) : "";
-      const newNote = {
-        id: crypto.randomUUID(),
-        capture,
-        image,
-        comment: noteComment,
-        steps: noteSteps,
-      };
-      notes.push(newNote);
-      await chrome.storage.local.set({ notes, selected: newNote.id, notice: "" });
-      return { success: true, note: newNote, count: notes.length };
-    } catch (e) {
-      await chrome.storage.local.set({ notice: e.message });
-      throw e;
-    } finally {
-      locks.delete(sender.tab.id);
+    if (message.type === "dismiss_request") {
+      return dismissRequest(message.id);
     }
+    if (message.type === "set_root") {
+      const res = await api("/set-root", { origin: message.origin, root: message.root });
+      await rememberLocalRoot(message.origin, res.root);
+      return res;
+    }
+    if (message.type === "pick_root") {
+      const res = await api("/pick-root", { origin: message.origin });
+      if (res?.root) await rememberLocalRoot(message.origin, res.root);
+      return res;
+    }
+    if (message.type === "reset_session") {
+      return api("/reset-session", { root: message.root });
+    }
+    if (message.type === "focus_session") {
+      return api("/focus-session", {
+        paneId: message.paneId,
+        root: message.root,
+      });
+    }
+    throw new Error("Unknown content action.");
   }
-  // Only packaged extension pages can pair or communicate with Deck.
+
   if (!ownPage) throw new Error("Extension page required.");
-  if (message.type === "edit" || message.type === "remove") {
-    const { notes = [], pendingBatch } = await chrome.storage.local.get(["notes", "pendingBatch"]);
-    if (pendingBatch) throw new Error("Resolve the pending delivery before editing comments.");
-    if (message.type === "remove")
-      await chrome.storage.local.set({ notes: notes.filter((n) => n.id !== message.id) });
-    else {
-      const note = notes.find((n) => n.id === message.id);
-      if (note) {
-        note.comment = String(message.comment).slice(0, 8000);
-        note.steps = String(message.steps).slice(0, 4000);
-      }
-      await chrome.storage.local.set({ notes });
-    }
-    return {};
-  }
   if (message.type === "pair") {
     const { token } = await api("/pair", { code: message.code });
     await chrome.storage.local.set({ token });
     return {};
   }
   if (message.type === "state") return api("/state");
-  if (message.type === "batch") return api("/batch", message.batch);
-  if (message.type === "cancel") return api("/cancel", { id: message.id });
+  if (message.type === "set_root") {
+    const res = await api("/set-root", { origin: message.origin, root: message.root });
+    await rememberLocalRoot(message.origin, res.root);
+    return res;
+  }
+  if (message.type === "pick_root") {
+    const res = await api("/pick-root", { origin: message.origin });
+    if (res?.root) await rememberLocalRoot(message.origin, res.root);
+    return res;
+  }
+  if (message.type === "dismiss_request") return dismissRequest(message.id);
   if (message.type === "mode") {
     const tab = await active();
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["bridge.js"] });

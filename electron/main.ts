@@ -210,9 +210,16 @@ const browserPanels = new BrowserPanels({
 // subscription per pane. Both deliver through the coordinator, so an event
 // reaches the window that owns the pane and no other. Created BEFORE the PTY
 // manager because every shell learns the endpoint's port at spawn.
+let notifyWebReviewHook:
+  | ((
+      paneId: number,
+      payload: Parameters<Parameters<typeof createHookServer>[0]["emitToOwner"]>[1],
+    ) => void)
+  | null = null;
 const hookServer = createHookServer({
   tokenFor: (paneId) => pty.hookTokenOf(paneId),
   emitToOwner: (paneId, payload) => {
+    notifyWebReviewHook?.(paneId, payload);
     const enabled =
       payload.agent === "codex" ? codexIntegration.enabled() : claudeIntegration.enabled();
     if (enabled) coordinator.deliver(paneId, EVENTS.hookEvent, payload);
@@ -258,17 +265,40 @@ const webReview = registerWebReview({
       return false;
     const [info] = await ptyInfo(await pty.snapshots([target.paneId]));
     coordinator.assertAccess(target.paneId, label);
+    const liveIds = [
+      target.agent === "codex" ? info?.codexSessionId : info?.agySessionId,
+      info?.codexIdentityState !== "locked" ? info?.reviewProcessIdentity : null,
+    ].filter((v): v is string => Boolean(v));
     return (
       info?.kind === "agent" &&
       info.agent === target.agent &&
       info.processId === target.processId &&
-      ((target.agent === "codex" ? info.codexSessionId : info.agySessionId) ||
-        (info.codexIdentityState !== "locked" ? info.reviewProcessIdentity : null)) ===
-        target.sessionId
+      liveIds.includes(target.sessionId)
     );
   },
   write: (label, id, data) => pty.write(label, id, data),
+  focusWindow: (label) => {
+    const win = windows.get(label);
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  },
+  pickDirectory: async (label) => {
+    const win = (label ? windows.get(label) : undefined) ?? [...windows.values()][0];
+    const result = win
+      ? await dialog.showOpenDialog(win, {
+          title: "Select Project Folder for Deck Review",
+          properties: ["openDirectory"],
+        })
+      : await dialog.showOpenDialog({
+          title: "Select Project Folder for Deck Review",
+          properties: ["openDirectory"],
+        });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  },
 });
+notifyWebReviewHook = (paneId, payload) => webReview.noteHook(paneId, payload);
 app.on("will-quit", () => webReview.dispose());
 
 function releaseOnClose(id: number): void {

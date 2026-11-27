@@ -5,7 +5,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CliQuotaAccount, CliQuotaSnapshot } from "../../lib/cli-manager-quota";
 const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("../../host/bridge", () => ({ invoke: mocks.invoke }));
-vi.mock("./rail-codex-cost", () => ({ RailCodexCost: () => null }));
 vi.stubGlobal("__deckHost", {});
 const { RailQuotaPanel } = await import("./rail-quota-panel");
 const { CliQuotaBody } = await import("./cli-quota");
@@ -110,27 +109,32 @@ it("never fills unknown quota and marks unavailable, cached and offline readings
   expect(host.textContent).toContain("CLI Manager offline");
   expect(host.querySelector(".rail-quota__state")?.textContent).toBe("Cached quota");
 });
-it("shows only Codex accounts in numeric order without a provider heading or count", async () => {
+it("shows Codex and AGY Ultra accounts without Agent cost or provider headings", async () => {
   await mount([
-    { ...account, agent: "agy", id: "acc1", name: "acc1" },
+    { ...account, agent: "agy", id: "acc1", name: "acc1", isUltra: false },
+    { ...account, agent: "agy", id: "ultra", name: "ultra", isUltra: true },
     { ...account, id: "codex10", name: "codex10" },
     account,
   ]);
+  expect(host.querySelector(".rail-quota__cost")).toBeNull();
+  expect(host.textContent).not.toContain("Agent cost");
   expect(host.querySelector(".rail-quota__toggle")).toBeNull();
   expect(host.querySelector("h3")).toBeNull();
   expect(host.textContent).not.toContain("Codex");
   expect([...host.querySelectorAll(".rail-quota__row-name")].map((n) => n.textContent)).toEqual([
     "codex1",
     "codex10",
+    "ultra",
   ]);
+  expect(host.querySelectorAll(".rail-quota__row-glyph")).toHaveLength(3);
   act(() => {
     cliQuota.value = snapshot([account]);
   });
   expect(host.querySelectorAll(".rail-quota__row")).toHaveLength(1);
 });
-it("explains an empty Codex list even when AGY accounts exist", async () => {
-  await mount([{ ...account, agent: "agy", id: "acc1", name: "acc1" }]);
-  expect(host.textContent).toContain("No Codex accounts in CLI Manager.");
+it("explains an empty quota list when only non-Ultra AGY accounts exist", async () => {
+  await mount([{ ...account, agent: "agy", id: "acc1", name: "acc1", isUltra: false }]);
+  expect(host.textContent).toContain("No Codex or AGY Ultra accounts in CLI Manager.");
   expect(host.querySelector(".rail-quota__row")).toBeNull();
 });
 it("shares the dock poll and opens the exact account only on double-click", async () => {

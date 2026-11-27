@@ -80,6 +80,62 @@
   height: 100%;
 }
 
+[data-matrix-theme] :is(.asr-rail, .window--sidebar > .deck-frame) {
+  --sidebar-bg: #030603;
+}
+
+[data-matrix-theme] .window--sidebar > .stage {
+  --sidebar-seam: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+[data-matrix-theme] .asr-rail {
+  --hair: color-mix(in srgb, var(--accent) 14%, transparent);
+  --hair-strong: color-mix(in srgb, var(--accent) 26%, transparent);
+  --state-hover-bg: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+[data-matrix-theme] .sidebar-brand {
+  text-transform: uppercase;
+  text-shadow: 0 0 6px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+[data-matrix-theme] .sidebar-brand__dev {
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  text-transform: none;
+}
+
+[data-matrix-theme] .asr-cluster__name {
+  color: var(--accent);
+  font-size: var(--type-meta);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+[data-matrix-theme] .asr-card__row[data-pane-id] {
+  --asr-card-focus-bg: color-mix(in srgb, var(--accent) 10%, var(--sidebar-bg));
+  --asr-card-focus-ink: #b8ffb8;
+  border-radius: 0;
+}
+
+[data-matrix-theme] .asr-card__row[data-pane-id][data-focused="true"] {
+  box-shadow:
+    inset 2px 0 var(--accent),
+    inset 0 0 18px color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+[data-matrix-theme] .asr-card__row[data-focused="true"] .asr-card__name {
+  text-shadow: 0 0 6px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+[data-matrix-theme] .asr-rail :is(.rail-quota__head, .rail-quota__cost-head) h2 {
+  color: var(--accent);
+  font-size: var(--type-meta);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
 /* The scrolling half. The footer row and the banner are pinned to the bottom
    of the column, so the rows have to scroll inside their own box rather than
    growing the rail past the cell — the same split `.wsbar__list` draws, and

@@ -4,6 +4,7 @@ import { webReviewHost } from "../host/web-review-host";
 import { tabViews } from "../terminal/tabs-store";
 import { settings } from "../settings/settings-store";
 import { resolveTheme } from "../settings/themes";
+import { workspacesData } from "../open-board/workspaces-store";
 import type { TabManager } from "../terminal/tab-manager-types";
 
 export let refreshWebReviewSessions: (() => Promise<void>) | undefined;
@@ -15,7 +16,18 @@ export function installWebReviewPublisher(manager: () => TabManager | null): () 
     publishing: Promise<void> | null = null,
     again = false,
     unlisten: (() => void) | undefined,
+    unlistenCommand: (() => void) | undefined,
     unlistenActive: (() => void) | undefined;
+  const knownRoots = (): string[] => {
+    const set = new Set<string>();
+    for (const tab of tabViews.value) {
+      if (tab.workspacePath) set.add(tab.workspacePath);
+    }
+    for (const recent of workspacesData.value?.recents ?? []) {
+      if (recent.path) set.add(recent.path);
+    }
+    return [...set];
+  };
   const publish = (): Promise<void> => {
     again = true;
     if (publishing) return publishing;
@@ -25,7 +37,7 @@ export function installWebReviewPublisher(manager: () => TabManager | null): () 
         try {
           const rows = manager()?.webReviewTargets?.(clientId) ?? [];
           reviewCandidates.value = rows;
-          await webReviewHost.publish(clientId, rows, resolveTheme(settings.value));
+          await webReviewHost.publish(clientId, rows, resolveTheme(settings.value), knownRoots());
         } catch (error) {
           console.warn("Web Review session update failed", error);
         }
@@ -68,9 +80,56 @@ export function installWebReviewPublisher(manager: () => TabManager | null): () 
       else unlisten = stop;
     })
     .catch(console.warn);
+  void webReviewHost
+    .onCommand?.((cmd) => {
+      if (stopped) return;
+      void (async () => {
+        try {
+          if (cmd.action === "spawn") {
+            if (!cmd.root) throw new Error("Project folder is required.");
+            const target = await manager()?.spawnWebReviewSession?.(
+              cmd.root,
+              cmd.screenLabel || "/",
+              clientId,
+            );
+            if (!target) throw new Error("Could not start a Codex session in this folder.");
+            await publish();
+            await webReviewHost.commandResult(cmd.commandId, true, target, null);
+          } else if (cmd.action === "close") {
+            const ok =
+              typeof cmd.paneId === "number"
+                ? ((await manager()?.closeWebReviewSession?.(cmd.paneId)) ?? false)
+                : false;
+            await publish();
+            await webReviewHost.commandResult(cmd.commandId, ok, null, null);
+          } else if (cmd.action === "focus") {
+            const ok =
+              typeof cmd.paneId === "number"
+                ? (manager()?.focusWebReviewSession?.(cmd.paneId) ?? false)
+                : false;
+            await webReviewHost.commandResult(cmd.commandId, ok, null, null);
+          } else {
+            await webReviewHost.commandResult(cmd.commandId, false, null, "Unknown command.");
+          }
+        } catch (error) {
+          await webReviewHost.commandResult(
+            cmd.commandId,
+            false,
+            null,
+            error instanceof Error ? error.message : "Web Review command failed.",
+          );
+        }
+      })().catch((error) => console.warn("Web Review command failed", error));
+    })
+    .then((stop) => {
+      if (stopped) stop();
+      else unlistenCommand = stop;
+    })
+    .catch(console.warn);
   const stopEffect = effect(() => {
     void tabViews.value;
     void settings.value;
+    void workspacesData.value;
     void publish();
   });
   refreshWebReviewSessions = async () => {
@@ -84,6 +143,7 @@ export function installWebReviewPublisher(manager: () => TabManager | null): () 
     stopEffect();
     clearInterval(timer);
     unlisten?.();
+    unlistenCommand?.();
     unlistenActive?.();
     reviewCandidates.value = [];
     void webReviewHost.forget(clientId).catch(() => {});

@@ -7,6 +7,7 @@ export interface CliQuotaAccount {
   readonly id: string;
   readonly name: string;
   readonly active: boolean;
+  readonly isUltra?: boolean;
   readonly state: "ready" | "unavailable" | "error";
   readonly limited: boolean;
   readonly observedAtMs: number | null;
@@ -67,12 +68,17 @@ export function parseCliManagerStatus(raw: unknown, checkedAtMs = Date.now()): C
           return at !== null && Number.isFinite(new Date(at).getTime()) ? at : null;
         };
         const name = typeof account.name === "string" ? account.name.slice(0, 80) : id;
+        const isUltra =
+          account.is_ultra === true ||
+          (typeof account.plan_type === "string" && account.plan_type.toLowerCase() === "ultra") ||
+          (typeof quota?.plan_type === "string" && quota.plan_type.toLowerCase() === "ultra");
         return [
           {
             agent,
             id,
             name,
             active: engine.active === id || engine.active === name,
+            isUltra,
             state: ready
               ? ("ready" as const)
               : quota?.status === "error"

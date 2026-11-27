@@ -51,7 +51,7 @@ export function ThemeModeSelector({
   const groupRef = useRef<HTMLDivElement>(null);
   const converting = useSignal(false);
   const current = settings.value;
-  const mode = themeModeOf(current);
+  const mode = themeModeOf({ ...current, matrixTheme: false });
 
   const select = async (next: ThemeMode): Promise<void> => {
     const themeId = CANONICAL_THEME_IDS[next];

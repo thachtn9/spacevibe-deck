@@ -19,6 +19,7 @@ export const CHANNELS = {
   webReviewForget: "web_review_forget",
   webReviewWrite: "web_review_write",
   webReviewResult: "web_review_result",
+  webReviewCommandResult: "web_review_command_result",
   webReviewState: "web_review_state",
   webReviewBounds: "web_review_bounds",
   webReviewConfigure: "web_review_configure",
@@ -242,6 +243,7 @@ export const CHANNELS = {
 export const EVENTS = {
   webReviewState: "web-review:state",
   webReviewDeliver: "web-review:deliver",
+  webReviewCommand: "web-review:command",
   webReviewActive: "web-review:active",
   webReviewConfigure: "web-review:configure",
   webReviewSelected: "web-review:selected",
